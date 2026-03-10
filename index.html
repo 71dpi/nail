@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>NAIL</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@700;900&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0d0804;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    position: fixed;
+    top: 0; left: 0;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    cursor: crosshair;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+document.addEventListener('scroll', e => e.preventDefault(), { passive: false });
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+
+const MAX_W = 420, MAX_H = 750;
+const W = Math.min(window.innerWidth, MAX_W);
+const H = Math.min(window.innerHeight, MAX_H);
+c.width = W; c.height = H;
+c.style.width = W + 'px'; c.style.height = H + 'px';
+const S = W / 390;
+
+// ─── LAYOUT ────────────────────────────────────────────────────────────────
+const BENCH_Y = H * 0.63;
+const NAIL_X  = W / 2;
+const NAIL_TIP_Y0 = BENCH_Y - 68 * S;
+const NAIL_BASE_Y = BENCH_Y + 22 * S;
+
+// Hammer geometry
+const HH_LEN  = 105 * S;   // handle length
+const HH_W    = 13  * S;   // handle width
+const HD_W    = 50  * S;   // head width
+const HD_H    = 30  * S;   // head height
+
+// ─── STATE ─────────────────────────────────────────────────────────────────
+let scene = 'start';  // start | play | success | bent | miss
+
+let nail, hammer, fx, particles, frame, resultTimer;
+
+function initState() {
+  nail = {
+    x: NAIL_X, tipY: NAIL_TIP_Y0, baseY: NAIL_BASE_Y,
+    bent: false, bentAnimT: 0,
+    bentCPX: 0, bentCPY: 0, bentEndX: 0, bentEndY: 0,
+    driveT: 0,
+  };
+  // Grip = right end of horizontal handle. Head is at the LEFT end, strikes downward.
+  const sx = NAIL_X + HH_LEN + HD_H * 0.5;
+  const sy = NAIL_TIP_Y0 - 95 * S - HD_W * 0.5;
+  hammer = {
+    x: sx, y: sy,        // grip (right end of handle)
+    sx, sy,              // start pos for reset
+    grabbed: false, hasHit: false,
+    trail: [],
+    impactX: 0, impactY: 0,
+  };
+  fx = { shakeT: 0, shakeX: 0, shakeY: 0, flashT: 0, flashHue: 0 };
+  particles = [];
+  frame = 0;
+  resultTimer = 0;
+}
+initState();
+
+// ─── HELPERS ───────────────────────────────────────────────────────────────
+function rr(x, y, w, h, r) {
+  r = Math.min(r, w/2, h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y);
+  ctx.arcTo(x+w, y, x+w, y+r, r);
+  ctx.lineTo(x+w, y+h-r);
+  ctx.arcTo(x+w, y+h, x+w-r, y+h, r);
+  ctx.lineTo(x+r, y+h);
+  ctx.arcTo(x, y+h, x, y+h-r, r);
+  ctx.lineTo(x, y+r);
+  ctx.arcTo(x, y, x+r, y, r);
+  ctx.closePath();
+}
+
+function headPos() {
+  // Head centered at (x - HH_LEN, y); striking face is the bottom: y + HD_W/2
+  return { x: hammer.x - HH_LEN, y: hammer.y + HD_W / 2 };
+}
+
+function getVel() {
+  const tr = hammer.trail;
+  if (tr.length < 2) return { vx:0, vy:0, speed:0 };
+  const a = tr[0], b = tr[tr.length-1];
+  const dt = (b.t - a.t) / 1000;
+  if (dt < 0.005) return { vx:0, vy:0, speed:0 };
+  const vx = (b.x - a.x)/dt, vy = (b.y - a.y)/dt;
+  return { vx, vy, speed: Math.hypot(vx, vy) };
+}
+
+function lerp(a,b,t) { return a + (b-a)*t; }
+function ease(t) { return t < 0.5 ? 2*t*t : -1+(4-2*t)*t; }
+
+// ─── INPUT ─────────────────────────────────────────────────────────────────
+function getP(e) {
+  const r = c.getBoundingClientRect();
+  const src = e.touches ? (e.touches[0] || e.changedTouches[0]) : e;
+  return {
+    x: (src.clientX - r.left) * (W / r.width),
+    y: (src.clientY - r.top)  * (H / r.height)
+  };
+}
+
+// Start screen button layout
+const BTN_SZ = 50 * S;
+const BTN_Y  = H - 80 * S;
+const BTNS = {
+  b71:   { x: W/2 - 88*S - BTN_SZ/2, y: BTN_Y, w: BTN_SZ, h: BTN_SZ },
+  share: { x: W/2          - BTN_SZ/2, y: BTN_Y, w: BTN_SZ, h: BTN_SZ },
+  ko:    { x: W/2 + 88*S  - BTN_SZ/2, y: BTN_Y, w: BTN_SZ, h: BTN_SZ },
+};
+
+function inBtn(b, px, py) {
+  return px>=b.x && px<=b.x+b.w && py>=b.y && py<=b.y+b.h;
+}
+
+function onHandle(px, py) {
+  const m = 22 * S;
+  // Handle runs from (x - HH_LEN, y) to (x, y) horizontally; grab the right 55%
+  return px >= hammer.x - HH_LEN * 0.55 - m && px <= hammer.x + m
+      && py >= hammer.y - HH_W - m && py <= hammer.y + HH_W + m;
+}
+
+c.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = getP(e);
+
+  if (scene === 'start') {
+    if (inBtn(BTNS.b71,   p.x, p.y)) { window.open('https://71dpi.github.io','_blank'); return; }
+    if (inBtn(BTNS.share, p.x, p.y)) { window.open('https://71dpi.github.io/gaems/vol1/#nail','_blank'); return; }
+    if (inBtn(BTNS.ko,    p.x, p.y)) { window.open('https://www.ko-fi.com/71dpi','_blank'); return; }
+    scene = 'play'; return;
+  }
+
+  if (scene === 'play' && !hammer.grabbed && !hammer.hasHit && onHandle(p.x, p.y)) {
+    hammer.grabbed = true;
+    hammer.trail = [{ x: p.x, y: p.y, t: performance.now() }];
+    return;
+  }
+
+  if ((scene === 'success' || scene === 'bent') && resultTimer > 70) {
+    initState(); scene = 'play';
+  }
+});
+
+c.addEventListener('pointermove', e => {
+  e.preventDefault();
+  if (scene !== 'play' || !hammer.grabbed) return;
+  const p = getP(e);
+  hammer.x = p.x; hammer.y = p.y;
+  const now = performance.now();
+  hammer.trail.push({ x: p.x, y: p.y, t: now });
+  hammer.trail = hammer.trail.filter(pt => now - pt.t < 120);
+});
+
+c.addEventListener('pointerup', e => {
+  e.preventDefault();
+  if (!hammer.grabbed) return;
+  hammer.grabbed = false;
+  if (scene === 'play' && !hammer.hasHit) {
+    // No hit on release — animate back
+    const { speed } = getVel();
+    if (speed < 100) resetHammer();
+    else setTimeout(resetHammer, 180);
+  }
+});
+
+c.addEventListener('pointercancel', () => { hammer.grabbed = false; resetHammer(); });
+
+function resetHammer() {
+  hammer.x = hammer.sx; hammer.y = hammer.sy;
+  hammer.grabbed = false; hammer.hasHit = false;
+  hammer.trail = [];
+}
+
+// ─── GAME LOGIC ────────────────────────────────────────────────────────────
+function checkHit() {
+  if (hammer.hasHit) return;
+  const hp = headPos();
+  const dist = Math.hypot(hp.x - nail.x, hp.y - nail.tipY);
+  if (dist > 38 * S) return;
+
+  hammer.hasHit = true;
+  hammer.grabbed = false;
+  hammer.impactX = hp.x;
+  hammer.impactY = hp.y;
+
+  const { speed } = getVel();
+  const xOff = Math.abs(hp.x - nail.x);
+
+  if (speed < 200) {
+    // Too slow — quiet miss, reset
+    setTimeout(() => { if (scene === 'play') resetHammer(); }, 300);
+    return;
+  }
+
+  if (xOff <= 13 * S && speed >= 380) {
+    doSuccess();
+  } else {
+    doBent(hp.x - nail.x);
+  }
+}
+
+function doSuccess() {
+  scene = 'success';
+  nail.driveT = 0;
+  for (let i = 0; i < 28; i++) {
+    particles.push({
+      x: nail.x, y: nail.tipY,
+      vx: (Math.random()-0.5)*260, vy: -Math.random()*320 - 40,
+      life: 1, decay: 0.018 + Math.random()*0.018,
+      r: 2 + Math.random()*4,
+      color: `hsl(${Math.random()*50+20},80%,65%)`
+    });
+  }
+  resultTimer = 0;
+}
+
+function doBent(dx) {
+  scene = 'bent';
+  nail.bent = true;
+  nail.bentAnimT = 0;
+
+  // Wild random bent points
+  const sign = dx > 0 ? 1 : -1;
+  const mag = (55 + Math.random()*65) * S;
+  nail.bentEndX = nail.x + sign * mag;
+  nail.bentEndY = nail.tipY - (20 + Math.random()*30)*S;
+  nail.bentCPX  = nail.x - sign * mag * 0.4;
+  nail.bentCPY  = (nail.tipY + nail.baseY)/2 - (10 + Math.random()*25)*S;
+
+  fx.shakeT  = 100;
+  fx.flashT  = 95;
+  fx.flashHue = 0;
+  resultTimer = 0;
+}
+
+// ─── DRAW ──────────────────────────────────────────────────────────────────
+function drawBg() {
+  // Dark workshop ambience
+  const bg = ctx.createRadialGradient(W/2, H*0.4, 50, W/2, H*0.4, W*0.9);
+  bg.addColorStop(0, '#2a1508');
+  bg.addColorStop(1, '#0d0804');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  // Subtle vignette
+  const vig = ctx.createRadialGradient(W/2,H/2, H*0.2, W/2,H/2, H*0.75);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vig; ctx.fillRect(0,0,W,H);
+}
+
+function drawBench() {
+  // Plank face
+  const g = ctx.createLinearGradient(0, BENCH_Y, 0, BENCH_Y + 120*S);
+  g.addColorStop(0, '#7a4520');
+  g.addColorStop(0.15, '#5e3318');
+  g.addColorStop(1, '#2e1808');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, BENCH_Y, W, H - BENCH_Y);
+
+  // Plank joints
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) {
+    const py = BENCH_Y + 30*S * i;
+    ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(W, py); ctx.stroke();
+  }
+
+  // Wood grain streaks
+  ctx.strokeStyle = 'rgba(0,0,0,0.07)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 14; i++) {
+    const gx = (i / 14) * W * 1.3 - W*0.15;
+    ctx.beginPath();
+    ctx.moveTo(gx, BENCH_Y);
+    ctx.lineTo(gx + W*0.08 + i*2, BENCH_Y + 120*S);
+    ctx.stroke();
+  }
+
+  // Top edge highlight
+  const eh = ctx.createLinearGradient(0, BENCH_Y, 0, BENCH_Y + 6*S);
+  eh.addColorStop(0, 'rgba(255,180,80,0.25)');
+  eh.addColorStop(1, 'rgba(255,180,80,0)');
+  ctx.fillStyle = eh;
+  ctx.fillRect(0, BENCH_Y, W, 6*S);
+}
+
+function drawNail() {
+  const { x, tipY, baseY, bent, bentAnimT, bentCPX, bentCPY, bentEndX, bentEndY, driveT } = nail;
+
+  // Compute drive offset
+  const driveOff = bent ? 0 : ease(driveT) * (BENCH_Y - tipY + 10*S);
+  const aTipY = tipY + driveOff;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  if (!bent) {
+    // Shadow
+    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+    ctx.lineWidth = 7*S;
+    ctx.beginPath(); ctx.moveTo(x+2*S, aTipY+2*S); ctx.lineTo(x+2*S, baseY); ctx.stroke();
+
+    // Shaft
+    const ng = ctx.createLinearGradient(x-3*S,0, x+5*S,0);
+    ng.addColorStop(0, '#777');
+    ng.addColorStop(0.4, '#e0e0e0');
+    ng.addColorStop(1, '#888');
+    ctx.strokeStyle = ng;
+    ctx.lineWidth = 6*S;
+    ctx.beginPath(); ctx.moveTo(x, aTipY); ctx.lineTo(x, baseY); ctx.stroke();
+
+    // Tip taper
+    ctx.strokeStyle = '#ccc';
+    ctx.lineWidth = 2*S;
+    ctx.beginPath(); ctx.moveTo(x, aTipY); ctx.lineTo(x, aTipY + 10*S); ctx.stroke();
+
+    // Head (flat cap)
+    ctx.lineCap = 'square';
+    ctx.strokeStyle = '#aaa';
+    ctx.lineWidth = 11*S;
+    ctx.beginPath(); ctx.moveTo(x - 4*S, aTipY); ctx.lineTo(x + 4*S, aTipY); ctx.stroke();
+    ctx.strokeStyle = '#ddd';
+    ctx.lineWidth = 3*S;
+    ctx.beginPath(); ctx.moveTo(x - 4*S, aTipY); ctx.lineTo(x + 4*S, aTipY); ctx.stroke();
+
+  } else {
+    // Bent nail using bezier — animate into final bent form
+    const t = ease(Math.min(1, bentAnimT));
+    const ex = lerp(x, bentEndX, t);
+    const ey = lerp(tipY, bentEndY, t);
+    const cpx = lerp(x, bentCPX, t);
+    const cpy = lerp((tipY+baseY)/2, bentCPY, t);
+
+    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+    ctx.lineWidth = 7*S;
+    ctx.beginPath();
+    ctx.moveTo(x+2, baseY);
+    ctx.quadraticCurveTo(cpx+2, cpy+2, ex+2, ey+2);
+    ctx.stroke();
+
+    const ng = ctx.createLinearGradient(x,0, bentEndX,0);
+    ng.addColorStop(0, '#888'); ng.addColorStop(0.5,'#ddd'); ng.addColorStop(1,'#777');
+    ctx.strokeStyle = ng;
+    ctx.lineWidth = 6*S;
+    ctx.beginPath();
+    ctx.moveTo(x, baseY);
+    ctx.quadraticCurveTo(cpx, cpy, ex, ey);
+    ctx.stroke();
+
+    // Bent tip head
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#ccc';
+    ctx.lineWidth = 10*S;
+    ctx.beginPath(); ctx.moveTo(ex-6*S, ey+3*S); ctx.lineTo(ex+6*S, ey-2*S); ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawHammer() {
+  if (scene === 'success') return;  // hide after nail is driven
+  const { x, y } = hammer;
+
+  ctx.save();
+
+  // --- Handle (wood) — horizontal, runs left from grip ---
+  const hg = ctx.createLinearGradient(x - HH_LEN, y - HH_W/2, x - HH_LEN, y + HH_W/2);
+  hg.addColorStop(0, '#5c2e0e');
+  hg.addColorStop(0.25, '#b8621a');
+  hg.addColorStop(0.55, '#d4782a');
+  hg.addColorStop(0.8, '#a05018');
+  hg.addColorStop(1, '#4a2008');
+  ctx.fillStyle = hg;
+  rr(x - HH_LEN, y - HH_W/2, HH_LEN, HH_W, 4*S);
+  ctx.fill();
+
+  // Handle grain (vertical streaks across the horizontal handle)
+  ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+  ctx.lineWidth = 0.8;
+  for (let i = 0; i < 7; i++) {
+    const gx2 = x - HH_LEN + (i / 7) * HH_LEN;
+    ctx.beginPath();
+    ctx.moveTo(gx2, y - HH_W/2 + 2);
+    ctx.lineTo(gx2 + 2, y + HH_W/2 - 2);
+    ctx.stroke();
+  }
+
+  // Grip bands (vertical lines near the right/grip end)
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.lineWidth = 3*S;
+  const g1x = x - HH_LEN * 0.18;
+  const g2x = x - HH_LEN * 0.28;
+  ctx.beginPath(); ctx.moveTo(g1x, y - HH_W/2); ctx.lineTo(g1x, y + HH_W/2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(g2x, y - HH_W/2); ctx.lineTo(g2x, y + HH_W/2); ctx.stroke();
+
+  // Grab zone highlight (glow on grip end when not grabbed)
+  if (!hammer.grabbed) {
+    const glow = ctx.createRadialGradient(x - HH_LEN * 0.15, y, 2, x - HH_LEN * 0.15, y, 30*S);
+    glow.addColorStop(0, 'rgba(255,200,80,0.2)');
+    glow.addColorStop(1, 'rgba(255,200,80,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(x - HH_LEN * 0.55, y - HH_W * 2, HH_LEN * 0.5, HH_W * 4);
+  }
+
+  // --- Head (metal) — vertical block at the left end of handle ---
+  // Head width (along handle x-axis) = HD_H, head height (perpendicular y-axis) = HD_W
+  const hx2 = x - HH_LEN - HD_H / 2;
+  const hy2 = y - HD_W / 2;
+  const mg = ctx.createLinearGradient(hx2, hy2, hx2 + HD_H, hy2);
+  mg.addColorStop(0, '#505050');
+  mg.addColorStop(0.3, '#808080');
+  mg.addColorStop(0.7, '#b0b0b0');
+  mg.addColorStop(1, '#e8e8e8');
+  ctx.fillStyle = mg;
+  rr(hx2, hy2, HD_H, HD_W, 4*S);
+  ctx.fill();
+
+  // Top face highlight
+  const fh = ctx.createLinearGradient(hx2, hy2, hx2, hy2 + HD_W * 0.4);
+  fh.addColorStop(0, 'rgba(255,255,255,0.5)');
+  fh.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = fh;
+  rr(hx2 + 2, hy2 + 2, HD_H - 4, HD_W * 0.4, 3*S);
+  ctx.fill();
+
+  // Striking face (bottom of head — brighter, faces down toward nail)
+  ctx.fillStyle = '#d0d0d0';
+  rr(hx2, hy2 + HD_W - 6*S, HD_H, 6*S, 2*S);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ─── ICON BUTTONS ──────────────────────────────────────────────────────────
+function drawIconButtons() {
+  for (const [key, b] of Object.entries(BTNS)) {
+    ctx.save();
+    // Pill background
+    ctx.shadowColor = 'rgba(0,0,0,0.4)'; ctx.shadowBlur = 12;
+    ctx.fillStyle = 'rgba(255,255,255,0.07)';
+    rr(b.x, b.y, b.w, b.h, 14*S); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,220,80,0.2)'; ctx.lineWidth = 1;
+    rr(b.x, b.y, b.w, b.h, 14*S); ctx.stroke();
+    ctx.restore();
+
+    const cx = b.x + b.w/2, cy = b.y + b.h/2;
+    ctx.save();
+    ctx.strokeStyle = '#f0d070'; ctx.fillStyle = '#f0d070';
+    ctx.lineWidth = 2*S; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+    if (key === 'b71') {
+      ctx.font = `900 ${19*S}px Inter,sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('71', cx, cy);
+    } else if (key === 'share') {
+      // Up arrow + box
+      ctx.beginPath(); ctx.moveTo(cx, cy-10*S); ctx.lineTo(cx, cy+5*S); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx-6*S, cy-4*S); ctx.lineTo(cx, cy-11*S); ctx.lineTo(cx+6*S, cy-4*S); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx-9*S, cy+1*S); ctx.lineTo(cx-11*S, cy+1*S);
+      ctx.lineTo(cx-11*S, cy+12*S); ctx.lineTo(cx+11*S, cy+12*S);
+      ctx.lineTo(cx+11*S, cy+1*S); ctx.lineTo(cx+9*S, cy+1*S);
+      ctx.stroke();
+    } else if (key === 'ko') {
+      // Coffee cup
+      ctx.beginPath();
+      ctx.moveTo(cx-8*S, cy-6*S); ctx.lineTo(cx-6*S, cy+8*S);
+      ctx.lineTo(cx+6*S, cy+8*S); ctx.lineTo(cx+8*S, cy-6*S);
+      ctx.closePath(); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx+11*S, cy+1*S, 4.5*S, -0.9, 0.9); ctx.stroke();
+      // Steam
+      for (let i=-1;i<=1;i++) {
+        ctx.beginPath();
+        const bx = cx+i*4.5*S;
+        ctx.moveTo(bx, cy-9*S);
+        ctx.bezierCurveTo(bx-3*S,cy-12*S, bx+3*S,cy-15*S, bx,cy-18*S);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function drawStartScreen() {
+  drawBg();
+  drawBench();
+
+  // Nail on start screen
+  ctx.save();
+  ctx.strokeStyle = '#aaa'; ctx.lineWidth = 5*S; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(NAIL_X, BENCH_Y-55*S); ctx.lineTo(NAIL_X, BENCH_Y+20*S); ctx.stroke();
+  ctx.lineCap='square'; ctx.strokeStyle='#ccc'; ctx.lineWidth=11*S;
+  ctx.beginPath(); ctx.moveTo(NAIL_X-4*S, BENCH_Y-55*S); ctx.lineTo(NAIL_X+4*S, BENCH_Y-55*S); ctx.stroke();
+  ctx.restore();
+
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  // Glow
+  ctx.shadowColor = '#f0c040'; ctx.shadowBlur = 60;
+  ctx.fillStyle = '#f0d060';
+  ctx.font = `900 ${86*S}px Inter,sans-serif`;
+  ctx.fillText('NAIL', W/2, H*0.28);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // Subtitle
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(255,200,80,0.45)';
+  ctx.font = `700 ${13*S}px Inter,sans-serif`;
+  ctx.letterSpacing = `${3*S}px`;
+  ctx.fillText('TAP ANYWHERE TO PLAY', W/2, H*0.4);
+  ctx.restore();
+
+  drawIconButtons();
+}
+
+// ─── OVERLAY MESSAGES ──────────────────────────────────────────────────────
+function drawMsg(text, color, y, size) {
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = color; ctx.shadowBlur = 30;
+  ctx.fillStyle = color;
+  ctx.font = `900 ${size*S}px Inter,sans-serif`;
+  ctx.fillText(text, W/2, y);
+  ctx.restore();
+}
+
+function drawHint() {
+  // Grip is at (hammer.sx, hammer.sy); head face descends to nail tip
+  const hx = hammer.sx - HH_LEN * 0.1;
+  const hy = hammer.sy + HD_W / 2;
+  const tx = NAIL_X;
+  const ty = NAIL_TIP_Y0 + 10*S;
+  const angle = Math.atan2(ty - hy, tx - hx);
+  const pulse = 0.4 + 0.6 * (Math.sin(frame * 0.06) * 0.5 + 0.5);
+
+  ctx.save();
+  ctx.globalAlpha = pulse * 0.55;
+  ctx.strokeStyle = '#f0d060';
+  ctx.lineWidth = 2*S;
+  ctx.setLineDash([8*S, 6*S]);
+  ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(tx * 0.6 + hx * 0.4, ty * 0.6 + hy * 0.4); ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = '#f0d060';
+  ctx.translate(hx + Math.cos(angle) * 55*S, hy + Math.sin(angle) * 55*S);
+  ctx.rotate(angle);
+  ctx.beginPath();
+  ctx.moveTo(12*S, 0); ctx.lineTo(-6*S, -6*S); ctx.lineTo(-6*S, 6*S);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+// ─── UPDATE ────────────────────────────────────────────────────────────────
+function update() {
+  frame++;
+
+  // Shake
+  if (fx.shakeT > 0) {
+    fx.shakeT--;
+    const intens = (fx.shakeT/100) * 18 * S;
+    fx.shakeX = (Math.random()-.5)*intens*2;
+    fx.shakeY = (Math.random()-.5)*intens*2;
+  } else { fx.shakeX = 0; fx.shakeY = 0; }
+
+  // Flash
+  if (fx.flashT > 0) { fx.flashT--; fx.flashHue = (fx.flashHue+18)%360; }
+
+  // Hit check
+  if (scene === 'play' && hammer.grabbed && !hammer.hasHit) checkHit();
+
+  // Animations
+  if (scene === 'success') {
+    resultTimer++;
+    nail.driveT = Math.min(1, nail.driveT + 0.035);
+    for (const p of particles) {
+      p.x += p.vx*0.016; p.y += p.vy*0.016; p.vy += 480*0.016; p.life -= p.decay;
+    }
+    particles = particles.filter(p => p.life > 0);
+  }
+  if (scene === 'bent') {
+    resultTimer++;
+    nail.bentAnimT = Math.min(1, nail.bentAnimT + 0.05);
+  }
+}
+
+// ─── RENDER ────────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0,0,W,H);
+
+  if (scene === 'start') { drawStartScreen(); return; }
+
+  ctx.save();
+  ctx.translate(fx.shakeX, fx.shakeY);
+
+  drawBg();
+
+  // Rainbow flash
+  if (fx.flashT > 0) {
+    const alpha = (fx.flashT/95) * 0.5;
+    ctx.fillStyle = `hsla(${fx.flashHue},100%,65%,${alpha})`;
+    ctx.fillRect(-20,-20,W+40,H+40);
+    // Secondary flash layer offset hue
+    ctx.fillStyle = `hsla(${(fx.flashHue+120)%360},100%,65%,${alpha*0.4})`;
+    ctx.fillRect(-20,-20,W+40,H+40);
+  }
+
+  drawBench();
+  drawNail();
+
+  if (scene === 'play' && !hammer.grabbed && !hammer.hasHit) drawHint();
+
+  drawHammer();
+  drawParticles();
+
+  // HUD
+  if (scene === 'play') {
+    ctx.save();
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillStyle='rgba(255,200,80,0.35)';
+    ctx.font=`700 ${11*S}px Inter,sans-serif`;
+    ctx.fillText('GRAB THE HANDLE · SWING FAST', W/2, 24*S);
+    ctx.restore();
+  }
+
+  if (scene === 'success') {
+    if (resultTimer > 15) {
+      drawMsg('NAILED IT!', '#f0d060', H*0.18, 52);
+    }
+    if (resultTimer > 80) {
+      ctx.save();
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle='rgba(255,200,80,0.4)';
+      ctx.font=`700 ${12*S}px Inter,sans-serif`;
+      ctx.fillText('TAP TO PLAY AGAIN', W/2, H*0.28);
+      ctx.restore();
+    }
+  }
+
+  if (scene === 'bent') {
+    if (resultTimer > 8) {
+      // Animated color for BENT text
+      const hue = (frame * 12) % 360;
+      drawMsg('BENT!', `hsl(${hue},100%,65%)`, H*0.18, 72);
+    }
+    if (resultTimer > 80) {
+      ctx.save();
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle='rgba(255,200,80,0.4)';
+      ctx.font=`700 ${12*S}px Inter,sans-serif`;
+      ctx.fillText('TAP TO TRY AGAIN', W/2, H*0.28);
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+}
+
+// ─── LOOP ──────────────────────────────────────────────────────────────────
+function loop() { update(); render(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
